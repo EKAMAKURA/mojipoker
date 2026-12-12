@@ -9,8 +9,12 @@ function Invoke-Step($name, [scriptblock]$block) {
   $script:results += [pscustomobject]@{ 項目 = $name; 判定 = $(if ($ok) { 'pass' } else { 'FAIL' }) }
 }
 Invoke-Step 'ビルド' { node build.cjs }
-Invoke-Step 'HTML 検査（外部参照なし・構文・🏠）' { node tests/check_html.cjs }
+Invoke-Step 'HTML 検査（外部参照なし・構文・🏠・字体と OFL・辞書の出典）' { node tests/check_html.cjs }
 Invoke-Step 'ルール（模擬RTDB・全ゲーム分）' { node --experimental-eventsource --test tests/rules.test.cjs }
+Invoke-Step 'カードと判定・再生' { node --test tests/engine.test.cjs }
+Invoke-Step '模擬RTDBで実ルール（通し・殿堂・拒否）' { node --experimental-eventsource --test tests/integration.test.cjs }
+Invoke-Step '音の合成' { node --test tests/audio.test.cjs }
+Invoke-Step '画面の通し（DOM 代役・3人＋途中参加）' { node --experimental-eventsource --test tests/ui_smoke.test.cjs }
 $results | Format-Table -AutoSize
 if ($results.判定 -contains 'FAIL') { Write-Host 'verify: FAIL' -ForegroundColor Red; exit 1 }
 Write-Host 'verify: PASS' -ForegroundColor Green
