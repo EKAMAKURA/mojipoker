@@ -1036,11 +1036,12 @@ table.tbl td { padding: 5px 4px; border-top: 1px solid var(--line); }
      * もう一度は待合室に見えている人と押した人で（online の並び。D15）。親は押した人
      */
     async after(db, tree, table, st, k, pid, online, rnd, now) {
+      // 人数がそろわない「もう一度」は after を書かない（全員の最終結果を消さず、押した人に知らせるだけ。D15）
+      if (k === 'again' && (online.length < E.MIN_PLAYERS || online.length > E.MAX_PLAYERS)) return 'count';
       for (const x of hallDue(tree, table, st)) await Actions.writeHall(db, table, st, x.r, x.pid);
       if (!(await tryPut(db, T_(table.id) + '/after', { k, by: pid, t: F.SERVER_TIME }))) return false;
       if ((await db.get('current')) === table.id) await db.remove('current');
       if (k === 'lobby') return 'lobby';
-      if (online.length < E.MIN_PLAYERS || online.length > E.MAX_PLAYERS) return 'count';
       const r = await Actions.start(db, Object.assign({}, tree, { current: null }), online, pid, rnd, now);
       return r === false ? 'nostart' : r; // after は書けたが、次のゲームは他の人が先にはじめた
     },
@@ -1158,7 +1159,7 @@ table.tbl td { padding: 5px 4px; border-top: 1px solid var(--line); }
     db: null, tree: null, offset: 0, offsetOk: false, conn: 'connecting',
     view: { table: null, st: null, verMismatch: false },
     busy: {}, screenKey: '', update: null, tick: null, joinMsg: '', editing: false, page: null,
-    played: {}, toTries: {}, exSel: {}, words: {}, votes: {}, sent: {}, seenStamps: {},
+    played: {}, toTries: {}, exSel: {}, words: {}, votes: {}, sent: {}, retryAt: {}, seenStamps: {}, stampN: {},
   };
   if (!iconById(S.icon) && ICONS.length) { S.icon = ICONS[Math.floor(Math.random() * ICONS.length)].id; localStorage.setItem(LS.icon, S.icon); }
   if (location.hash.length > 1) {
@@ -1230,6 +1231,7 @@ table.tbl td { padding: 5px 4px; border-top: 1px solid var(--line); }
   const connLine = () => h('div', { id: 'conn', text: connText() });
   const nameOf = (st, p) => (p === S.me ? 'あなた' : String(st.names[p] || '？'));
   const online = () => { const on = F.onlinePlayers(S.tree, Date.now(), S.offset); if (!on.some((p) => p.pid === S.me)) on.push({ pid: S.me, name: S.name, icon: S.icon }); return on; };
+  const late = (st) => serverNow() >= st.deadline - 300; // 締め切り後の記録は再生で無効になるので送らない
   const hallMap = () => (S.tree && S.tree.hall) || {};
   const left = (end) => Math.max(0, Math.ceil((end - serverNow()) / 1000));
   const setBody = (deep) => { if (document.body && document.body.classList) document.body.classList.toggle('deep', !!deep); };
@@ -1437,8 +1439,18 @@ table.tbl td { padding: 5px 4px; border-top: 1px solid var(--line); }
     const { table, st } = S.view;
     if (!S.db || !table || !st || st.stopped || !S.offsetOk || !(st.RP[st.r] || []).includes(S.me)) return;
     if (serverNow() < st.shownEnd) return;
+    if (Date.now() < (S.retryAt[table.id + ':' + st.mark] || 0)) return; // 通信エラーの後は3秒あける
     if (st.phase === 'build' && !st.wordDone[S.me]) sendWord(table, st, true);
     if (st.phase === 'vote' && !st.voteDone[S.me]) { const v = S.votes[table.id + ':' + st.r]; if (v && v.a) sendVote(table, st, true); }
+  }
+
+  /** 一度だけの記録を送る（言葉・投票）。拒否＝もう有るか締め切り後なので送り直さない。通信エラーはボタンを戻し、自動送信は3秒あけて再試行 */
+  function sendOnce(k, st, auto, write) {
+    if (S.sent[k]) return;
+    if (late(st)) { S.sent[k] = true; if (!auto) toast('時間切れでした'); rebuild(); return; }
+    S.sent[k] = true; rebuild(); // 送った時点で入力を止める
+    write().then((ok) => { if (!ok && !auto) toast('送れませんでした（時間切れ）'); },
+      (e) => { S.sent[k] = false; S.retryAt[S.view.table ? S.view.table.id + ':' + st.mark : ''] = Date.now() + 3000; if (!auto) fail(e); else console.warn('自動送信に失敗。3秒後にもう一度', e); rebuild(); });
   }
 
   // ======== 待合室 ========
@@ -1540,6 +1552,7 @@ table.tbl td { padding: 5px 4px; border-top: 1px solid var(--line); }
       };
       const send = () => act(async () => {
         const v = S.view.st; if (!v || v.mark !== st.mark || v.exDone[S.me]) return;
+        if (late(v)) { toast('時間切れでした（交換なし）'); goBtn.disabled = true; return; }
         const d = sel.map((x) => (x ? '1' : '0')).join('');
         if (d.indexOf('1') >= 0) { cards.forEach((e, s) => { if (sel[s]) e.classList.toggle('fly', true); }); playNow('toss'); }
         goBtn.disabled = true;
@@ -1566,19 +1579,18 @@ table.tbl td { padding: 5px 4px; border-top: 1px solid var(--line); }
   const wordKey = (table, st) => table.id + ':' + st.r;
   function wordState(table, st) {
     const k = wordKey(table, st);
-    return S.words[k] || (S.words[k] = { o: [0, 1, 2, 3, 4], sm: [false, false, false, false, false], di: -1, dc: '', ka: false, sel: null });
+    if (S.words[k]) return S.words[k];
+    const raw = ((table.word[st.r] || {})[S.me]); // 送った後に読み込み直したら、送った記録から
+    const w = raw ? E.cleanWord(handChars(st, S.me), raw) : { o: [0, 1, 2, 3, 4], sm: [false, false, false, false, false], di: -1, dc: '', ka: false };
+    return (S.words[k] = Object.assign(w, { sel: null }));
   }
   function sendWord(table, st, auto) {
-    const k = wordKey(table, st) + ':w';
-    if (S.sent[k]) return;
-    S.sent[k] = true;
     const L = wordState(table, st);
     const w = { o: L.o.join(''), sm: L.sm.map((x) => (x ? '1' : '0')).join(''), di: L.di, dc: L.di >= 0 ? L.dc : '', ka: L.ka };
-    G.Actions.word(S.db, table.id, st.r, S.me, w).then((ok) => { if (!ok && !auto) toast('送れませんでした（時間切れ）'); }, // 拒否は一度だけの記録がもう有るか締め切り後。送り直さない
-      (e) => { S.sent[k] = false; fail(e); });
+    sendOnce(wordKey(table, st) + ':w', st, auto, () => G.Actions.word(S.db, table.id, st.r, S.me, w));
   }
   function renderBuild(table, st) {
-    const done = !!st.wordDone[S.me];
+    const done = !!st.wordDone[S.me] || !!S.sent[wordKey(table, st) + ':w'];
     show('build:' + table.id + ':' + st.r + ':' + (done ? 1 : 0), (root) => {
       const tm = timerEl();
       const hc = handChars(st, S.me);
@@ -1588,8 +1600,8 @@ table.tbl td { padding: 5px 4px; border-top: 1px solid var(--line); }
       const yakuBox = h('div', { class: 'yaku' });
       const smBtn = h('button', { class: 'outline', onclick: () => toggleSmall() }, '小さい「っ」にする');
       const dkBtn = h('button', { class: 'outline', onclick: () => cycleDaku() }, '');
-      const kaBtn = h('button', { class: 'outline', onclick: () => { L.ka = !L.ka; playNow('tap'); paint(); } }, 'カタカナで見せる');
-      const goBtn = h('button', { class: 'btn', onclick: () => { goBtn.disabled = true; playNow('tap'); sendWord(table, st, false); } }, 'これで勝負');
+      const kaBtn = h('button', { class: 'outline', onclick: () => { if (done) return; L.ka = !L.ka; playNow('tap'); paint(); } }, 'カタカナで見せる');
+      const goBtn = h('button', { class: 'btn', onclick: () => { playNow('tap'); sendWord(table, st, false); } }, 'これで勝負');
       const waitNote = h('div', { class: 'note center' });
       const w = () => ({ o: L.o, sm: L.sm, di: L.di, dc: L.dc, ka: L.ka });
       const conv = (s) => (s === L.di ? L.dc : hc[s]); // 手札の位置 s の変換後の字
@@ -1598,6 +1610,7 @@ table.tbl td { padding: 5px 4px; border-top: 1px solid var(--line); }
       const swap = (a, b) => { const o = L.o; const x = o[a]; o[a] = o[b]; o[b] = x; };
       const moveTo = (a, b) => { const o = L.o; const [x] = o.splice(a, 1); o.splice(b, 0, x); };
       function tapCard(pos) {
+        if (done) return;
         if (dragged) { dragged = false; return; }
         if (L.sel == null) L.sel = pos;
         else if (L.sel === pos) L.sel = null;
@@ -1605,12 +1618,14 @@ table.tbl td { padding: 5px 4px; border-top: 1px solid var(--line); }
         playNow('tap'); paint();
       }
       function toggleSmall() {
+        if (done) return;
         if (L.sel == null) { toast('先にカードをタップして選んでね'); return; }
         const s = L.o[L.sel];
         if (!E.canSmall(conv(s))) return;
         L.sm[s] = !L.sm[s]; playNow('tap'); paint();
       }
       function cycleDaku() {
+        if (done) return;
         if (L.sel == null) { toast('先にカードをタップして選んでね'); return; }
         const s = L.o[L.sel];
         if (!E.canConvert(hc[s])) return;
@@ -1636,7 +1651,9 @@ table.tbl td { padding: 5px 4px; border-top: 1px solid var(--line); }
         const d = drag; drag = null;
         if (!d.moved) return;
         dragged = true; setTimeout(() => { dragged = false; }, 50);
+        d.el.style.visibility = 'hidden'; // ドラッグ中のカード自身を拾わない
         let target = document.elementFromPoint ? document.elementFromPoint(e.clientX, e.clientY) : null;
+        d.el.style.visibility = '';
         while (target && !(target.getAttribute && target.getAttribute('data-pos') != null)) target = target.parentElement;
         const to = target ? Number(target.getAttribute('data-pos')) : d.pos;
         if (to !== d.pos) { moveTo(d.pos, to); L.sel = null; playNow('tap'); }
@@ -1690,12 +1707,12 @@ table.tbl td { padding: 5px 4px; border-top: 1px solid var(--line); }
   function stampList(table, r) {
     const out = [];
     const raw = table.stamps[r] || {};
-    for (const p of Object.keys(raw)) { const xs = raw[p] || {}; for (const n of Object.keys(xs)) if (xs[n]) out.push({ key: p + ':' + n, p, s: xs[n].s, a: xs[n].a }); }
+    for (const p of Object.keys(raw)) { if (!(S.view.st && (S.view.st.RP[r] || []).includes(p))) continue; const xs = raw[p] || {}; for (const n of Object.keys(xs)) if (xs[n]) out.push({ key: p + ':' + n, p, s: xs[n].s, a: xs[n].a }); }
     return out;
   }
   function renderRev(table, st, player) {
     const r = st.r, author = st.order[r][st.i];
-    show('rev:' + table.id + ':' + r + ':' + st.i, (root) => {
+    show('rev:' + table.id + ':' + r + ':' + st.i + ':' + (player ? 'p' : 'w' + (joinedOf(table) ? 1 : 0)), (root) => {
       const wd = st.words[r][author], ka = wd.w.ka;
       const tm = timerEl();
       const cards = wd.chars.map((c) => cardEl(c, ka, 'back'));
@@ -1705,17 +1722,18 @@ table.tbl td { padding: 5px 4px; border-top: 1px solid var(--line); }
         const v = S.view.st; if (!v || v.mark !== st.mark) return;
         await G.Actions.act(S.db, table.id, S.view.table.log.length, { p: S.me, k: 'next', f: v.mark });
       }, 'next') }, st.i + 1 < st.order[r].length ? '次の人へ' : '投票へ') : null;
-      let myN = Object.keys(((table.stamps[r] || {})[S.me]) || {}).length;
+      const nk = table.id + ':' + r;
+      S.stampN[nk] = Math.max(S.stampN[nk] || 0, Object.keys(((table.stamps[r] || {})[S.me]) || {}).length);
       const stampBtns = player ? h('div', { class: 'stamps' }, STAMPS.map((label, s) => h('button', { onclick: () => {
-        if (myN >= STAMP_MAX) { toast('スタンプは1ラウンド' + STAMP_MAX + '回まで'); return; }
-        const n = myN++; playNow('stamp');
+        if (S.stampN[nk] >= STAMP_MAX) { toast('スタンプは1ラウンド' + STAMP_MAX + '回まで'); return; }
+        const n = S.stampN[nk]++; playNow('stamp');
         G.Actions.stamp(S.db, table.id, r, S.me, n, s, author).catch(fail);
       } }, label))) : null;
       const seen = S.seenStamps[table.id + ':' + r] || (S.seenStamps[table.id + ':' + r] = new Set(stampList(table, r).map((x) => x.key)));
       put(root, topRow(st, '発表 ' + (st.i + 1) + '/' + st.order[r].length, tm), odaiBox(st, r),
         h('div', { class: 'row', style: 'justify-content:center' }, iconEl(st.icons[author], 32), h('b', { class: 'head', style: 'font-size:20px', text: nameOf(st, author) + (author === S.me ? 'の言葉' : 'さんの言葉') })),
         stage, yakuEl, stampBtns, nextBtn,
-        player ? null : h('div', { class: 'note center', text: '観戦中' }),
+        player ? null : h('div', { class: 'note center', text: '観戦中' }), player ? null : joinPart(table, st),
         player ? unlockBar() : null, abortButton(table, st));
       let yakuShown = false;
       S.tick = () => {
@@ -1748,21 +1766,19 @@ table.tbl td { padding: 5px 4px; border-top: 1px solid var(--line); }
   // ======== 投票（1番→2番の順にタップ） ========
   function sendVote(table, st, auto) {
     const k = table.id + ':' + st.r;
-    if (S.sent[k + ':v']) return;
     const v = S.votes[k]; if (!v || !v.a) return;
-    S.sent[k + ':v'] = true;
-    G.Actions.vote(S.db, table.id, st.r, S.me, v.a, st.RP[st.r].length > 3 ? v.b : null).then((ok) => { if (!ok && !auto) toast('送れませんでした（時間切れ）'); },
-      (e) => { S.sent[k + ':v'] = false; fail(e); });
+    sendOnce(k + ':v', st, auto, () => G.Actions.vote(S.db, table.id, st.r, S.me, v.a, st.RP[st.r].length > 3 ? v.b : null));
   }
   function renderVote(table, st, player) {
-    const r = st.r, done = !!st.voteDone[S.me];
-    show('vote:' + table.id + ':' + r + ':' + (done ? 1 : 0) + ':' + (player ? 1 : 0), (root) => {
+    const r = st.r, done = !!st.voteDone[S.me] || !!S.sent[table.id + ':' + r + ':v'];
+    show('vote:' + table.id + ':' + r + ':' + (done ? 1 : 0) + ':' + (player ? 'p' : 'w' + (joinedOf(table) ? 1 : 0)), (root) => {
       const tm = timerEl();
       const k = table.id + ':' + r;
-      const V = S.votes[k] || (S.votes[k] = { a: null, b: null });
+      const mineV = (table.votes[r] || {})[S.me]; // 送った後に読み込み直したら、送った記録から
+      const V = S.votes[k] || (S.votes[k] = { a: mineV ? mineV.a : null, b: mineV && mineV.b ? mineV.b : null });
       const two = st.RP[r].length > 3;
       const list = h('div', { style: 'display:flex;flex-direction:column;gap:8px' });
-      const goBtn = h('button', { class: 'btn', onclick: () => { goBtn.disabled = true; sendVote(table, st, false); } }, 'これで投票');
+      const goBtn = h('button', { class: 'btn', onclick: () => sendVote(table, st, false) }, 'これで投票');
       const waitNote = h('div', { class: 'note center' });
       const others = st.order[r].filter((p) => p !== S.me || !player);
       const paint = () => {
@@ -1782,7 +1798,7 @@ table.tbl td { padding: 5px 4px; border-top: 1px solid var(--line); }
       paint();
       put(root, topRow(st, '投票', tm), odaiBox(st, r),
         h('div', { class: 'note center', text: !player ? '観戦中（投票はできません）' : done ? '投票しました。ほかの人を待っています' : two ? 'いちばん面白い言葉を「1番」、次を「2番」にタップ（自分には入れられません）' : 'いちばん面白い言葉をタップ（自分には入れられません）' }),
-        list, player && !done ? goBtn : null, waitNote, player ? unlockBar() : null, abortButton(table, st));
+        list, player && !done ? goBtn : null, waitNote, player ? null : joinPart(table, st), player ? unlockBar() : null, abortButton(table, st));
       return () => {
         const v = S.view.st; if (!v) return;
         const rest = v.RP[v.r].filter((p) => !v.voteDone[p]).length;
@@ -1800,18 +1816,18 @@ table.tbl td { padding: 5px 4px; border-top: 1px solid var(--line); }
     const pressed = !!hv[S.me];
     const can = player && author !== S.me && (st.RP[r] || []).includes(S.me) && !pressed;
     return h('button', { class: 'hallbtn' + (pressed || made ? ' on' : ''), disabled: !can, onclick: () => act(async () => {
-      await G.Actions.hallVote(S.db, table.id, r, author, S.me); playNow('stamp');
+      if (await G.Actions.hallVote(S.db, table.id, r, author, S.me)) playNow('stamp');
     }, 'hv:' + r + ':' + author) }, (made ? '🏆 殿堂入り ' : '殿堂入り！ ') + n);
   }
   function renderRes(table, st, player) {
     const r = st.r;
-    show('res:' + table.id + ':' + r, (root) => {
+    show('res:' + table.id + ':' + r + ':' + (player ? 'p' : 'w' + (joinedOf(table) ? 1 : 0)), (root) => {
       const tm = timerEl();
       const list = h('div', { style: 'display:flex;flex-direction:column;gap:8px' });
       const nextLabel = h('div', { class: 'note center' });
       put(root, topRow(st, '結果発表', tm), odaiBox(st, r),
         h('div', { class: 'title', style: 'font-size:32px', text: '結果発表！' }),
-        list, nextLabel,
+        list, nextLabel, player ? null : joinPart(table, st),
         h('div', { class: 'note center', text: '殿堂入り！は、作った人以外の参加者の半数以上（' + E.hallNeed(st.RP[r].length) + '人）で殿堂に残ります' }),
         abortButton(table, st));
       const paint = () => {
@@ -1883,20 +1899,24 @@ table.tbl td { padding: 5px 4px; border-top: 1px solid var(--line); }
   }
 
   // ======== 観戦（D3・D12） ========
+  const joinedOf = (table) => !!(table.join && table.join[S.me]);
+  /** 観戦の人の「次のラウンドから参加」（どの場面でも出す。D3） */
+  function joinPart(table, st) {
+    if (joinedOf(table)) return h('div', { class: 'note center', text: '次のラウンドから参加します' });
+    const pending = Object.keys(table.join || {}).filter((p) => !st.P.includes(p)).length;
+    if (!(st.r + 1 < E.N_R && st.RP[st.r].length + pending < E.MAX_PLAYERS)) return null;
+    return h('button', { class: 'btn', onclick: () => act(async () => {
+      const ok = await G.Actions.join(S.db, table.id, S.me, S.name, S.icon);
+      if (!ok) toast('参加できませんでした');
+    }, 'join') }, '次のラウンドから参加');
+  }
   function renderWatch(table, st) {
-    const joined = !!(table.join && table.join[S.me]);
-    show('watch:' + table.id + ':' + st.mark + ':' + (joined ? 1 : 0), (root) => {
+    show('watch:' + table.id + ':' + st.mark + ':' + (joinedOf(table) ? 1 : 0), (root) => {
       const label = { deal: 'カードを配っています', ex: '交換中', build: '言葉づくり中' }[st.phase] || '';
-      const pending = Object.keys(table.join || {}).filter((p) => !st.P.includes(p)).length;
-      const canJoin = !joined && st.r + 1 < E.N_R && st.RP[st.r].length + pending < E.MAX_PLAYERS;
       put(root, h('div', { class: 'title', style: 'font-size:28px', text: '観戦中' }),
         roundPill(st, label), odaiBox(st, st.r),
         h('div', { class: 'box' }, h('b', { text: 'あそんでいる人' }), progress(st, st.phase === 'ex' ? st.exDone : st.phase === 'build' ? st.wordDone : {}, '…')),
-        joined ? h('div', { class: 'note center', text: '次のラウンドから参加します' }) : null,
-        canJoin ? h('button', { class: 'btn', onclick: () => act(async () => {
-          const ok = await G.Actions.join(S.db, table.id, S.me, S.name, S.icon);
-          if (!ok) toast('参加できませんでした');
-        }, 'join') }, '次のラウンドから参加') : null,
+        joinPart(table, st),
         abortButton(table, st), connLine());
       return null;
     });

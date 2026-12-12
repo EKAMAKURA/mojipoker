@@ -165,15 +165,6 @@ test('画面: 3人で 入口→待合室→3ラウンド（交換・言葉づく
     assert.equal(meta.host, pidOf(mom)); assert.equal(P0, pidOf(mom), 'はじめた人が先頭');
     let st = view().st;
 
-    // ---- 途中から来た人は観戦（手札なし・音なし。D12）→ 次のラウンドから参加（D3） ----
-    kid = mkUser('まご');
-    await enter(kid);
-    await until(() => has(kid, /観戦中/) && btn(kid, /次のラウンドから参加/), '観戦の画面');
-    assert.equal(cds(kid).length, 0, '観戦の端末に手札は出ない');
-    btn(kid, /次のラウンドから参加/).fire('click');
-    await until(() => server().tables[tid].join && server().tables[tid].join[pidOf(kid)], '参加の記録');
-    await until(() => has(kid, /次のラウンドから参加します/), '参加の予約の表示');
-
     // ---- 配る ----
     jumpTo(st.start + E.T.LOTTERY + 10);
     await until(() => users.every((u) => has(u, /カードを配ります/) && cds(u).length === 5), 'カードが配られる');
@@ -183,6 +174,11 @@ test('画面: 3人で 入口→待合室→3ラウンド（交換・言葉づく
 
     // ---- 交換1回目: はは は2枚こうかん、ほかは このまま ----
     await until(() => users.every((u) => has(u, /交換 1回目/) && btn(u, /このまま/)), '交換1回目');
+    // 途中から来た人は観戦（手札なし・音なし。D12）
+    kid = mkUser('まご');
+    await enter(kid);
+    await until(() => has(kid, /観戦中/) && btn(kid, /次のラウンドから参加/), '観戦の画面');
+    assert.equal(cds(kid).length, 0, '観戦の端末に手札は出ない');
     assert.ok(has(mom, /山札 残り127枚/), '山札の残り（142−15）');
     cds(mom)[1].fire('click'); cds(mom)[2].fire('click');
     await until(() => btn(mom, /2枚こうかん/), '2枚こうかん');
@@ -212,17 +208,37 @@ test('画面: 3人で 入口→待合室→3ラウンド（交換・言葉づく
     await until(() => cds(mom)[1].textContent.startsWith('だ') && has(mom, /あと0回/), '゛゜');
     btn(mom, /カタカナで見せる/).fire('click');
     await until(() => cds(mom)[1].textContent.startsWith('ダ'), 'カタカナ');
-    assert.ok(has(mom, /役（できると光る）/) && has(mom, /ファイブカード/));
     btn(mom, /これで勝負/).fire('click');
+    // むすこ は「しいんろび」→ 並べ替えと び→ぴ→ひ で「ひろいんし」（ことば入り）。光る役を確かめる
+    assert.equal(cds(son).map((e) => e.textContent).join(''), 'しいんろび', 'むすこ の手札（seed=3）');
+    const target = [4, 3, 1, 2, 0], cur = [0, 1, 2, 3, 4];
+    for (let i = 0; i < 5; i++) {
+      const j = cur.indexOf(target[i]);
+      if (j === i) continue;
+      cds(son)[i].fire('click'); cds(son)[j].fire('click'); cds(son)[j].fire('click'); // 選ぶ→入れ替え→選び直しを外す
+      [cur[i], cur[j]] = [cur[j], cur[i]];
+    }
+    await until(() => cds(son).map((e) => e.textContent).join('') === 'びろいんし', 'むすこ の並べ替え');
+    cds(son)[0].fire('click');
+    btn(son, /゛゜を変える/).fire('click'); btn(son, /゛゜を変える/).fire('click');
+    await until(() => cds(son)[0].textContent.startsWith('ひ'), 'び→ぴ→ひ');
+    const litOf = (u) => u.appEl.all().filter((e) => e.tagName === 'SPAN' && e.className === 'on' && / \+\d$/.test(e.textContent)).map((e) => e.textContent.replace(/ \+\d$/, ''));
+    assert.deepEqual(litOf(son), ['ことば入り'], '光る役');
+    assert.ok(has(son, /辞書にある4文字の言葉が入っている/));
     btn(son, /これで勝負/).fire('click');
     await until(() => { const w = server().tables[tid].word; return w && w[0] && w[0][P0] && w[0][pidOf(son)]; }, '2人の言葉');
     const momW = server().tables[tid].word[0][P0];
     assert.deepEqual({ o: momW.o, sm: momW.sm, di: momW.di, dc: momW.dc, ka: momW.ka }, { o: '10234', sm: '00001', di: 0, dc: 'だ', ka: true });
+    assert.deepEqual(litOf(mom), E.yakuNames(E.yakuOf(E.wordChars(momHand, E.cleanWord(momHand, momW)))), '光る役は判定どおり');
+    assert.equal(server().tables[tid].word[0][pidOf(son)].o, '43120');
+    assert.ok(!btn(mom, /これで勝負/) && cds(mom).every((e) => !e.ls.click), '送った後は並べ替えられない');
+    // ちち は並べ替えだけして放っておく → 残り0秒の並びが自動で送られる（D6）
+    cds(dad)[0].fire('click'); cds(dad)[1].fire('click');
     await until(() => has(mom, /あと1人が考え中/), 'あと1人');
     jumpTo(view().st.shownEnd + 100);
     await until(() => view().st.phase === 'rev', 'ちち の自動送信で早締め（D6）');
     st = view().st;
-    assert.ok(server().tables[tid].word[0][pidOf(dad)], 'ちち の言葉が自動で送られた');
+    assert.equal(server().tables[tid].word[0][pidOf(dad)].o, '10234', 'ちち の残り0秒の並びが自動で送られた');
     const momChars = st.words[0][P0].chars;
     const kata = E.showChars(momChars, true).join('');
     assert.ok(/ダ/.test(kata) && /ュ/.test(kata), 'カタカナの見た目: ' + kata);
@@ -240,6 +256,10 @@ test('画面: 3人で 入口→待合室→3ラウンド（交換・言葉づく
         btn(son, /わらった/).fire('click');
         await until(() => mom.appEl.all().some((e) => e.className === 'float' && /わらった　むすこ/.test(e.textContent)), 'スタンプがふわっと出る');
         assert.ok(!btn(kid, /わらった/), '観戦の人はスタンプを押せない');
+        // 発表の場面でも、観戦の人は「次のラウンドから参加」を押せる（D3）
+        btn(kid, /次のラウンドから参加/).fire('click');
+        await until(() => server().tables[tid].join && server().tables[tid].join[pidOf(kid)], '参加の記録');
+        await until(() => has(kid, /次のラウンドから参加します/), '参加の予約の表示');
       }
       if (i === 2) assert.ok(all().every((u) => has(u, new RegExp(kata))), 'カタカナ表示が発表で同じ見た目');
       btn(mom, /次の人へ|投票へ/).fire('click');

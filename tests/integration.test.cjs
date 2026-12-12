@@ -85,7 +85,10 @@ for (const n of [3, 8]) {
       assert.equal(h.ka, true); assert.equal(h.w, st.words[r][st.RP[r][0]].chars.join(''));
     }
     assert.equal(G.duty(tree(), table, st, NOW), null);
-    const t3 = await G.Actions.after(db, tree(), table, st, 'again', 'p2', on, lcg(99), NOW);
+    assert.equal(await G.Actions.after(db, tree(), table, st, 'again', 'p2', people(2), lcg(99), NOW), 'count', '2人では もう一度 しない');
+    assert.equal(await G.Actions.after(db, tree(), table, st, 'again', 'p2', people(9), lcg(99), NOW), 'count', '9人では もう一度 しない');
+    assert.ok(!view().table.after && view().st.phase === 'final', '人数がそろわないときは最終結果のまま（after を書かない）');
+    const t3 =await G.Actions.after(db, tree(), table, st, 'again', 'p2', on, lcg(99), NOW);
     assert.ok(t3 && t3 !== tid);
     assert.equal(view().table.meta.host, 'p2', 'もう一度の親は押した人');
     assert.equal(await G.Actions.after(db, tree(), table, st, 'lobby', 'p0', on, lcg(1), NOW), false, 'after は一度だけ');

@@ -198,19 +198,31 @@ test('時間切れ: 交換なし・言葉は手札の並び・投票なし。印
   for (const p of st.RP[0]) assert.equal(st.results[0][p].vote, 0);
 });
 
-test('途中参加（D3）: 始まりの1秒より前の join だけ次のラウンドから、9人目は入らない', () => {
-  const m = meta(7), R = Rec();
+test('途中参加（D3）: 始まりの1秒より前の join だけ次のラウンドから（3人の卓で境目を確かめる）', () => {
+  const m = meta(3), R = Rec();
   let st = go(m, R);
   const toRes = () => { for (let g = 0; g < 30 && !(st.phase === 'res'); g++) { R.to(st); st = go(m, R); } };
   toRes();
   const tNext = st.deadline; // res の to をこの時刻に書く → 次のラウンドの始まり
-  R.join('j1', tNext - 1001); R.join('j2', tNext - 999); R.join('j3', tNext - 2000);
+  R.join('j1', tNext - 1001); R.join('j2', tNext - 1000); R.join('j3', tNext - 2000);
   R.to(st, tNext); st = go(m, R);
   assert.equal(st.r, 1);
-  assert.deepEqual(st.RP[1].slice(7), ['j3'], '早い順に1人だけ（8人まで）');
-  assert.ok(!st.RP[1].includes('j2'));
+  assert.deepEqual(st.RP[1].slice(3), ['j3', 'j1'], '1秒より前の人だけ、早い順');
+  assert.ok(!st.RP[1].includes('j2'), 'ちょうど1秒前は次の次から');
   assert.ok(st.P.includes('j3')); assert.equal(st.sum.j3, 0);
   assert.equal(st.names.j3, 'あとj3');
+  toRes(); R.to(st); st = go(m, R);
+  assert.equal(st.r, 2); assert.deepEqual(st.RP[2].slice(3), ['j3', 'j1', 'j2'], 'j2 はラウンド3から');
+});
+test('途中参加（D3）: 9人目は入らない', () => {
+  const m = meta(7), R = Rec();
+  let st = go(m, R);
+  for (let g = 0; g < 30 && !(st.phase === 'res'); g++) { R.to(st); st = go(m, R); }
+  const tNext = st.deadline;
+  R.join('j1', tNext - 3000); R.join('j2', tNext - 2000);
+  R.to(st, tNext); st = go(m, R);
+  assert.deepEqual(st.RP[1].slice(7), ['j1'], '8人まで');
+  assert.ok(!st.P.includes('j2'));
 });
 
 test('抜けた人（D4）: 記録が無くても進み、点は残り、発表もされる', () => {
@@ -255,7 +267,7 @@ test('word の項目ごとの検査（sm が つやゆよ 以外・dc が組に�
   assert.equal(E.cleanWord(hand, { o: '01234', sm: '00000', di: 2, dc: 'は' }).di, -1, 'もとの字は使っていない');
   assert.equal(E.cleanWord(hand, { o: '01234', sm: '00000', di: 2, dc: 'ぱ' }).di, 2);
 });
-test('続けての早締め: to deal の1件と記録だけで言葉づくりの終わりまで進む・途中参加は最終順位に0点で載る', () => {
+test('続けての早締め: to deal の1件と記録だけで言葉づくりの終わりまで進む・途中参加は最終順位に載る（出ていないラウンドは0点）', () => {
   const m = meta(3), R = Rec();
   let st = go(m, R);
   R.to(st); const s0 = st.deadline;
@@ -267,5 +279,7 @@ test('続けての早締め: to deal の1件と記録だけで言葉づくりの
   assert.ok(st.RP[1].includes('j1'));
   for (let g = 0; g < 60 && st.phase !== 'final'; g++) { R.to(st); st = go(m, R); }
   const j = st.standings.find((x) => x.pid === 'j1');
-  assert.ok(j); assert.equal(j.sum, 0);
+  assert.ok(j, '最終順位に載る');
+  assert.equal(st.results[0].j1, undefined, '出ていないラウンドは点なし');
+  assert.equal(j.sum, st.results[1].j1.pts + st.results[2].j1.pts, '合計は出たラウンドの和（ラウンド1は0点）');
 });

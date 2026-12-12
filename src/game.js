@@ -243,11 +243,12 @@
      * もう一度は待合室に見えている人と押した人で（online の並び。D15）。親は押した人
      */
     async after(db, tree, table, st, k, pid, online, rnd, now) {
+      // 人数がそろわない「もう一度」は after を書かない（全員の最終結果を消さず、押した人に知らせるだけ。D15）
+      if (k === 'again' && (online.length < E.MIN_PLAYERS || online.length > E.MAX_PLAYERS)) return 'count';
       for (const x of hallDue(tree, table, st)) await Actions.writeHall(db, table, st, x.r, x.pid);
       if (!(await tryPut(db, T_(table.id) + '/after', { k, by: pid, t: F.SERVER_TIME }))) return false;
       if ((await db.get('current')) === table.id) await db.remove('current');
       if (k === 'lobby') return 'lobby';
-      if (online.length < E.MIN_PLAYERS || online.length > E.MAX_PLAYERS) return 'count';
       const r = await Actions.start(db, Object.assign({}, tree, { current: null }), online, pid, rnd, now);
       return r === false ? 'nostart' : r; // after は書けたが、次のゲームは他の人が先にはじめた
     },
